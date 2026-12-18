@@ -113,6 +113,32 @@ Deletes old Cloud Run revisions and Artifact Registry Docker images, keeping the
 most recent `KEEP_COUNT` (default: 3). Meant to be run periodically to prevent
 image storage from accumulating.
 
+What it will not delete, whatever its age (decided in `cleanup_plan.py`):
+
+- **An image something runs.** The images of every Cloud Run revision it keeps
+  (the newest `KEEP_COUNT` per service, and any revision serving traffic), and
+  the image of every Cloud Run **job**, which pulls its image on every run.
+- **Part of a kept image.** A buildx push writes an index plus platform and
+  attestation manifests; they count as one image, are kept together and are
+  deleted index first. `KEEP_COUNT=3` means three images, not three manifests.
+- **A secret version pinned by number** (`name:2`) by a service or job.
+
+If it cannot tell what is in use, it deletes nothing from Artifact Registry or
+Secret Manager and ends `DEGRADED`. It ends with a summary: what was (or would
+be) deleted, what was kept, and the bytes freed.
+
+Settings per project go in `~/.config/cleanup-cloudrun/<project>.env`
+(`KEEP_COUNT`, `SECRET_KEEP_COUNT`, `BUCKET_AGE_DAYS`); a value on the command
+line wins. `TYPED_CONFIRM=1` there makes a real run ask for the project id to be
+typed in (or `CONFIRM_PROJECT=<id>` from a script): for projects where a mistake
+would hurt.
+
+```bash
+# ~/.config/cleanup-cloudrun/my-important-project.env
+KEEP_COUNT=10
+TYPED_CONFIRM=1
+```
+
 Configure via `.env` in the same directory or environment variables:
 
 ```bash
