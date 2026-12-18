@@ -106,6 +106,15 @@ done
 # Final banner. A run that could not read part of the project is not a clean
 # run: say so, and exit non-zero so a caller can tell.
 finish() {
+  if [[ -n "${N_REV_DEL+x}" ]]; then
+    local verb="deleted"; [[ "${DRY_RUN}" == "1" ]] && verb="would delete"
+    echo "=== Summary ==="
+    echo "  Cloud Run revisions: ${verb} ${N_REV_DEL}, kept ${N_REV_KEEP}"
+    echo "  Images (manifests):  ${verb} ${N_IMG_DEL}, kept ${N_IMG_KEEP} (${N_IMG_INUSE} in use)," \
+         "$(python3 -c "print(f'{${IMG_BYTES}/2**30:.2f} GB')") freed"
+    echo "  Secret versions:     ${verb} ${N_SEC_DEL}, kept ${N_SEC_PINNED} pinned"
+    echo ""
+  fi
   if [[ -s "${_DEGRADED_FLAG}" ]]; then
     echo "=== Done (DEGRADED -- some gcloud calls failed; see !! above) ==="
     exit 2
@@ -270,6 +279,19 @@ fi
 # --- resolve project and common config ---
 GOOGLE_CLOUD_PROJECT="${PROJECT_ARG:-${GOOGLE_CLOUD_PROJECT:-}}"
 GOOGLE_CLOUD_PROJECT="${GOOGLE_CLOUD_PROJECT:?Set GOOGLE_CLOUD_PROJECT in .env, the environment, or pass as first argument}"
+# Per-project settings: ~/.config/cleanup-cloudrun/<project>.env, if present.
+# A value already in the environment (KEEP_COUNT=10 cleanup-cloudrun ...) wins.
+# Besides KEEP_COUNT, SECRET_KEEP_COUNT and BUCKET_AGE_DAYS it may set
+# TYPED_CONFIRM=1: deleting for real then needs the project id typed in.
+_PROJECT_ENV="${XDG_CONFIG_HOME:-$HOME/.config}/cleanup-cloudrun/${GOOGLE_CLOUD_PROJECT}.env"
+if [[ -f "${_PROJECT_ENV}" ]]; then
+  _saved="$(for _v in KEEP_COUNT SECRET_KEEP_COUNT BUCKET_AGE_DAYS TYPED_CONFIRM; do
+    if [[ -n "${!_v+x}" ]]; then printf '%s=%q\n' "${_v}" "${!_v}"; fi; done)"
+  # shellcheck disable=SC1090
+  source "${_PROJECT_ENV}"
+  eval "${_saved}"
+  echo "Settings: ${_PROJECT_ENV}"
+fi
 KEEP_COUNT="${KEEP_COUNT:-3}"
 SECRET_KEEP_COUNT="${SECRET_KEEP_COUNT:-1}"
 
@@ -321,6 +343,47 @@ if [[ -z "${GCLOUD_ACCOUNT_OK:-}" ]]; then
   fi
   echo ""
 fi
+
+if [[ "${TYPED_CONFIRM:-0}" == "1" && "${DRY_RUN}" != "1" ]]; then
+  if [[ "${CONFIRM_PROJECT:-}" != "${GOOGLE_CLOUD_PROJECT}" ]]; then
+    if [[ ! -t 0 ]]; then
+      echo "This project asks for its id typed in before deleting (TYPED_CONFIRM=1)." >&2
+      echo "From a script: CONFIRM_PROJECT=${GOOGLE_CLOUD_PROJECT} cleanup-cloudrun ${GOOGLE_CLOUD_PROJECT}" >&2
+      exit 1
+    fi
+    read -r -p "Type the project id to delete for real: " _TYPED
+    if [[ "${_TYPED}" != "${GOOGLE_CLOUD_PROJECT}" ]]; then
+      echo "Aborted."
+      exit 1
+    fi
+    echo ""
+  fi
+fi
+
+# ---------------------------------------------------------------------------
+# What is in use: images that kept revisions and jobs run, and secret versions
+# they pin by number (cleanup_plan.py). If it cannot be read, nothing is
+# deleted from Artifact Registry or Secret Manager: unknown is not "unused".
+# ---------------------------------------------------------------------------
+PLAN="${SCRIPT_DIR}/cleanup_plan.py"
+_IN_USE="$(mktemp)"
+trap 'rm -f "${_DEGRADED_FLAG}" "${_IN_USE}"' EXIT
+IN_USE_OK=1
+_err="$(mktemp)"
+if ! python3 "${PLAN}" in-use "${GOOGLE_CLOUD_PROJECT}" "${KEEP_COUNT}" >"${_IN_USE}" 2>"${_err}"; then
+  IN_USE_OK=0
+  _mark_degraded
+  echo "  !! cannot tell which images and secrets are in use -- Artifact Registry and" >&2
+  echo "     Secret Manager will be skipped (nothing deleted there)" >&2
+  head -3 "${_err}" | sed 's/^/     /' >&2
+fi
+rm -f "${_err}"
+echo "In use:   $(grep -c '^image' "${_IN_USE}" || true) image(s), $(grep -c '^secret' "${_IN_USE}" || true) pinned secret version(s)"
+echo ""
+
+# Totals for the summary at the end.
+N_REV_DEL=0; N_REV_KEEP=0; N_IMG_DEL=0; N_IMG_KEEP=0; N_IMG_INUSE=0; IMG_BYTES=0
+N_SEC_DEL=0; N_SEC_PINNED=0
 
 # ---------------------------------------------------------------------------
 # Helper: trim old App Engine versions, keeping the newest `keep` per service.
@@ -398,28 +461,31 @@ trim_revisions() {
   local svc="$1" region="$2"
   echo "  revisions: ${svc} (${region})"
 
-  local revisions
-  if ! revisions=$(gcloud_query "revisions of ${svc}" run revisions list \
-    --service="${svc}" \
-    --region="${region}" \
-    --project="${GOOGLE_CLOUD_PROJECT}" \
-    --sort-by="~metadata.creationTimestamp" \
-    --format="value(metadata.name)"); then
-    echo "    !! cannot list revisions -- skipping ${svc} (nothing deleted)"
+  local plan err
+  err="$(mktemp)"
+  if ! plan=$(python3 "${PLAN}" revisions "${GOOGLE_CLOUD_PROJECT}" "${svc}" "${region}" \
+      "${KEEP_COUNT}" 2>"${err}"); then
+    _mark_degraded
+    echo "    !! cannot plan revisions -- skipping ${svc} (nothing deleted)"
+    head -3 "${err}" | sed 's/^/       /'
+    rm -f "${err}"
     return
   fi
+  rm -f "${err}"
 
-  if [[ -z "${revisions}" ]]; then
+  if [[ -z "${plan}" ]]; then
     echo "    no revisions found"
     return
   fi
 
-  local count=0
-  while IFS= read -r rev; do
-    count=$((count + 1))
-    if [[ ${count} -le ${KEEP_COUNT} ]]; then
-      echo "    keeping  ${rev}"
+  local action rev why
+  while IFS=$'\t' read -r action rev why; do
+    [[ -z "${rev}" ]] && continue
+    if [[ "${action}" == "keep" ]]; then
+      N_REV_KEEP=$((N_REV_KEEP + 1))
+      echo "    keeping  ${rev}${why:+  (${why})}"
     else
+      N_REV_DEL=$((N_REV_DEL + 1))
       echo "    deleting ${rev}"
       if [[ "${DRY_RUN}" != "1" ]]; then
         gcloud_mutate "      " run revisions delete "${rev}" \
@@ -428,7 +494,7 @@ trim_revisions() {
           --quiet || true
       fi
     fi
-  done <<< "${revisions}"
+  done <<< "${plan}"
 }
 
 # ---------------------------------------------------------------------------
@@ -438,39 +504,52 @@ trim_ar_image() {
   local img_path="$1" label="$2"
   echo "  images:    ${label}"
 
-  local digests
-  local raw
-  if ! raw=$(gcloud_query "images in ${img_path}" artifacts docker images list "${img_path}" \
-    --format="value(createTime,version)" \
-    --project="${GOOGLE_CLOUD_PROJECT}"); then
-    echo "    !! cannot list images -- skipping ${label} (nothing deleted)"
+  if [[ "${IN_USE_OK}" != "1" ]]; then
+    echo "    !! in-use images unknown -- skipped (nothing deleted)"
     return
   fi
-  digests=$(printf '%s\n' "${raw}" | grep -v "^Listing" | sort -r | awk '{print $2}')
 
-  if [[ -z "${digests}" ]]; then
+  local plan err
+  err="$(mktemp)"
+  if ! plan=$(python3 "${PLAN}" images "${GOOGLE_CLOUD_PROJECT}" "${img_path}" \
+      "${KEEP_COUNT}" "${_IN_USE}" 2>"${err}"); then
+    _mark_degraded
+    echo "    !! cannot plan images -- skipping ${label} (nothing deleted)"
+    head -3 "${err}" | sed 's/^/       /'
+    rm -f "${err}"
+    return
+  fi
+  rm -f "${err}"
+
+  if [[ "$(printf '%s\n' "${plan}" | grep -cv '^bytes' || true)" == "0" ]]; then
     echo "    no versions found"
     return
   fi
 
-  local count=0
-  while IFS= read -r digest; do
+  local action digest why
+  while IFS=$'\t' read -r action digest why; do
     [[ -z "${digest}" ]] && continue
-    count=$((count + 1))
-    if [[ ${count} -le ${KEEP_COUNT} ]]; then
-      echo "    keeping  ${digest:0:19}..."
-    else
-      echo "    deleting ${digest:0:19}..."
-      if [[ "${DRY_RUN}" != "1" ]]; then
-        gcloud_mutate "      " artifacts docker images delete \
-          "${img_path}@${digest}" \
-          --delete-tags \
-          --async \
-          --project="${GOOGLE_CLOUD_PROJECT}" \
-          --quiet || true
-      fi
-    fi
-  done <<< "${digests}"
+    case "${action}" in
+      bytes)
+        IMG_BYTES=$((IMG_BYTES + digest)) ;;
+      keep)
+        N_IMG_KEEP=$((N_IMG_KEEP + 1))
+        [[ "${why}" == "in use" ]] && N_IMG_INUSE=$((N_IMG_INUSE + 1))
+        echo "    keeping  ${digest:0:19}...  (${why})" ;;
+      delete)
+        N_IMG_DEL=$((N_IMG_DEL + 1))
+        echo "    deleting ${digest:0:19}...  (${why})"
+        if [[ "${DRY_RUN}" != "1" ]]; then
+          # Not --async: a failed delete is reported, and an index is gone
+          # before its children are asked to go.
+          gcloud_mutate "      " artifacts docker images delete \
+            "${img_path}@${digest}" \
+            --delete-tags \
+            --project="${GOOGLE_CLOUD_PROJECT}" \
+            --quiet || true
+        fi ;;
+    esac
+  done <<< "${plan}"
 }
 
 # ---------------------------------------------------------------------------
@@ -500,13 +579,22 @@ trim_secret_versions() {
     return
   fi
 
+  if [[ "${IN_USE_OK}" != "1" ]]; then
+    echo "    !! pinned versions unknown -- skipped (nothing destroyed)"
+    return
+  fi
+
   local count=0
   while IFS= read -r ver; do
     [[ -z "${ver}" ]] && continue
     count=$((count + 1))
-    if [[ ${count} -le ${keep} ]]; then
+    if grep -qx "secret	${secret}	${ver##*/}" "${_IN_USE}"; then
+      N_SEC_PINNED=$((N_SEC_PINNED + 1))
+      echo "    keeping  ${ver}  (pinned by a service or job)"
+    elif [[ ${count} -le ${keep} ]]; then
       echo "    keeping  ${ver}"
     else
+      N_SEC_DEL=$((N_SEC_DEL + 1))
       echo "    destroying ${ver}"
       if [[ "${DRY_RUN}" != "1" ]]; then
         gcloud_mutate "      " secrets versions destroy "${ver}" \
